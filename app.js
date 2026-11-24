@@ -2,7 +2,10 @@
   'use strict';
 
   const KEY = 'wpm.v1';       // settings and position (small; written often)
-  const DOC = 'wpm.doc';      // { text, title, chapters } (large; written only when the text changes)
+  const DOC = 'wpm.doc';      // the old single-document store; only read to migrate, or kept when IndexedDB is unavailable
+  const STATS = 'wpm.stats';  // { days: { 'YYYY-MM-DD': { words, ms } } }
+  const RAMP_MS = 8000, RAMP_FROM = 0.7;   // "ease in": the first seconds of a run start at 70% speed and rise to 100%
+  const REWIND_SENTENCE = 12, REWIND_WORDS = 5;   // on resume: back to the sentence start if near, else a few words
   const SIZES = [14, 16, 18, 20, 22, 25, 28, 32, 36, 42, 48];
   const THEMES = ['auto', 'light', 'dark'];
   const FONTS = ['serif', 'sans', 'mono'];
@@ -23,9 +26,17 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   const $ = (id) => document.getElementById(id);
 
   // ---------- state ----------
-  // state: { pos, wpm, chunk, size, mode, pauses, theme, font, hue } — pos is the index of the first highlighted word.
+  // state: { pos, book, wpm, chunk, size, mode, pauses, ramp, theme, font, hue } — pos is the index of the first
+  // highlighted word in the open book (book is its id); it is written back to the book's record now and then.
   let state = load();
-  let doc = loadDoc();
+  // the open book: { id, title, text, chapters, pos, words, hash, snip, addedAt, openedAt }; id is null for the sample
+  let doc = { id: null, title: '', text: SAMPLE, chapters: [], pos: 0 };
+  let lib = [];          // the library: every book without its text, { id, title, snip, words, pos, hash, addedAt, openedAt }
+  let ready = false;     // false until the library has loaded
+  let sought = false;    // the user jumped somewhere since they last played, so don't rewind on resume
+  let rampAt = 0;        // when this run began, while it is still easing in
+  let hw = 0;            // furthest position counted in the stats so far in this run
+  let tick = 0;          // when the last step was counted for the stats
   let words = [];        // [{ w, p }] — the word and the index of its paragraph
   let bounds = [0];      // first word of each section shown in guide mode
   let win = { a: 0, b: 0 };   // the words currently rendered in guide mode
@@ -41,31 +52,163 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   let iconKey = '';
 
   function load() {
-    const d = { pos: 0, wpm: 250, chunk: 1, size: 4, mode: 'guide', pauses: false, theme: 'auto', font: 'serif', hue: 150 };
+    const d = { pos: 0, book: null, wpm: 250, chunk: 1, size: 4, mode: 'guide', pauses: false, ramp: true, theme: 'auto', font: 'serif', hue: 150 };
     try { return { ...d, ...JSON.parse(localStorage.getItem(KEY)) }; } catch { return d; }
   }
-  function loadDoc() {
-    try {
-      const d = JSON.parse(localStorage.getItem(DOC));
-      if (d && typeof d.text === 'string') return { title: '', chapters: [], ...d };
-    } catch {}
-    // earlier versions kept the text in the settings
-    const text = typeof state.text === 'string' ? state.text : SAMPLE;
-    delete state.text;
-    return { text, title: '', chapters: [] };
+
+  let saveTimer = 0, bookTimer = 0;
+  function save(soon) {   // soon: for things that change on every step; settings at most once a second, the book less often
+    if (soon) {
+      saveTimer ||= setTimeout(() => { saveTimer = 0; writeState(); }, 1000);
+      bookTimer ||= setTimeout(() => { bookTimer = 0; saveBook(); }, 5000);   // the book record is big, so write it rarely
+      return;
+    }
+    clearTimeout(saveTimer); clearTimeout(bookTimer); saveTimer = bookTimer = 0;
+    writeState();
+    saveBook();
+  }
+  let frozen = false;    // the library didn't load: leave the saved book and place alone
+  function writeState() { if (frozen) return; try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }
+
+  // ---------- library storage ----------
+  // Books live in IndexedDB (database 'wpm', store 'books'). If that isn't available (private mode, blocked),
+  // they live in memory and the open one is also kept in localStorage, as before.
+  const store = {
+    db: null,
+    mem: new Map(),
+    async open() {   // 'ok', 'unavailable', or 'timeout' (it may just be slow, so don't treat the library as empty)
+      let timedOut = false;
+      try {
+        this.db = await new Promise((ok, no) => {
+          const timeout = setTimeout(() => { timedOut = true; no(new Error('IndexedDB timed out')); }, 4000);
+          const r = indexedDB.open('wpm', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('books', { keyPath: 'id' });
+          r.onsuccess = () => { clearTimeout(timeout); ok(r.result); };
+          r.onerror = r.onblocked = () => { clearTimeout(timeout); no(r.error); };
+        });
+        this.db.onversionchange = () => { this.db.close(); this.db = null; };
+      } catch { this.db = null; }
+      return this.db ? 'ok' : timedOut ? 'timeout' : 'unavailable';
+    },
+    run(mode, fn) {   // one transaction; resolves with the request's result once it has committed
+      return new Promise((ok, no) => {
+        const t = this.db.transaction('books', mode);
+        const r = fn(t.objectStore('books'));
+        t.oncomplete = () => ok(r?.result);
+        t.onerror = t.onabort = () => no(t.error);
+      });
+    },
+    async all() { return this.db ? this.run('readonly', (s) => s.getAll()).then((a) => a.map(metaOf)) : [...this.mem.values()].map(metaOf); },
+    async get(id) { return this.db ? this.run('readonly', (s) => s.get(id)) : this.mem.get(id); },
+    async put(rec) {   // resolves false if it couldn't be kept
+      try {
+        if (this.db) { await this.run('readwrite', (s) => s.put(rec)); return true; }
+        this.mem.set(rec.id, rec);
+        localStorage.setItem(DOC, JSON.stringify(rec));
+        return true;
+      } catch {
+        if (!this.db) try { localStorage.removeItem(DOC); } catch {}
+        return false;
+      }
+    },
+    // Update fields of a stored book without sending its text: read and write in one transaction, and do
+    // nothing if the book has gone or its text has been replaced (by another tab) since we opened it.
+    async patch(id, hash, f) {
+      try {
+        if (this.db) {
+          await new Promise((ok, no) => {
+            const t = this.db.transaction('books', 'readwrite'), s = t.objectStore('books'), g = s.get(id);
+            g.onsuccess = () => { const r = g.result; if (r && r.hash === hash) s.put({ ...r, ...f }); };
+            t.oncomplete = () => ok();
+            t.onerror = t.onabort = () => no(t.error);
+          });
+        } else {
+          const r = this.mem.get(id);
+          if (r && r.hash === hash) { Object.assign(r, f); localStorage.setItem(DOC, JSON.stringify(r)); }
+        }
+        return true;
+      } catch { return false; }
+    },
+    async del(id) {
+      try {
+        if (this.db) await this.run('readwrite', (s) => s.delete(id));
+        else { this.mem.delete(id); if (JSON.parse(localStorage.getItem(DOC))?.id === id) localStorage.removeItem(DOC); }
+      } catch {}
+    },
+  };
+
+  const metaOf = (b) => ({ id: b.id, title: b.title, snip: b.snip, words: b.words, pos: b.pos, hash: b.hash, addedAt: b.addedAt, openedAt: b.openedAt });
+  const label = (b) => b.title || b.snip || 'Untitled';
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const countWords = (t) => (t.match(/\S+/g) || []).length;
+  const snipOf = (t) => t.trim().slice(0, 80).replace(/\s+/g, ' ');
+  function hashOf(t) {   // length plus FNV-1a: enough to spot the same text being opened twice
+    let h = 2166136261;
+    for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619);
+    return t.length + ':' + (h >>> 0).toString(36);
+  }
+  function syncMeta(rec) {
+    const m = metaOf(rec), i = lib.findIndex((b) => b.id === rec.id);
+    if (i < 0) lib.push(m); else lib[i] = m;
   }
 
-  let saveTimer = 0;
-  function save(soon) {   // soon: at most once a second, for things that change on every step
-    if (soon) { saveTimer ||= setTimeout(save, 1000); return; }
-    clearTimeout(saveTimer); saveTimer = 0;
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+  let warned = false;
+  function persist(rec) { return store.put(rec).then(warn); }   // the whole record, text included: only for a new or edited book
+  const norm = (t) => t.replace(/\r\n?/g, '\n');   // the editor's textarea does this too, so compare like with like
+  const LIB = 'wpm.lib';   // bumped when books are added or deleted, to tell other tabs
+  const warn = (ok) => {
+    if (!ok && !warned) { warned = true; toast('Couldn’t save this book on this device, so it won’t be here after you close the page.'); }
+    return ok;
+  };
+  // write where the open book has got to (a no-op unless it moved); only the place is sent, never the text
+  function saveBook() {
+    if (!doc.id || doc.pos === state.pos) return;
+    doc.pos = state.pos;
+    syncMeta(doc);
+    store.patch(doc.id, doc.hash, { pos: doc.pos }).then(warn);
   }
-  function saveDoc() {
-    try { localStorage.setItem(DOC, JSON.stringify(doc)); return true; } catch {
-      localStorage.removeItem(DOC);
-      return false;
+
+  // ---------- reading stats ----------
+  let stats = loadStats();
+  let pending = {};      // this tab's unsaved reading, by day; merged into what's stored when it is written
+  let statsTimer = 0;
+  function loadStats() {
+    try { const s = JSON.parse(localStorage.getItem(STATS)); if (s && s.days && typeof s.days === 'object') return s; } catch {}
+    return { days: {} };
+  }
+  function dayKey(d = new Date()) {   // local date, so a day ends at the reader's midnight
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  function tally(n, ms) {   // words read and time taken since the last step; only called for steps while playing
+    if (n <= 0 || ms <= 0) return;
+    const d = (pending[dayKey()] ||= { words: 0, ms: 0 });
+    d.words += n; d.ms += Math.round(ms);
+    saveStats(true);
+  }
+  function saveStats(soon) {
+    if (soon) { statsTimer ||= setTimeout(saveStats, 5000); return; }
+    clearTimeout(statsTimer); statsTimer = 0;
+    stats = loadStats();   // another tab may have written since; add only our own deltas to what's there
+    if (!Object.keys(pending).length) return;
+    for (const [k, v] of Object.entries(pending)) {
+      const d = (stats.days[k] ||= { words: 0, ms: 0 });
+      d.words += v.words; d.ms += v.ms;
     }
+    pending = {};
+    const keys = Object.keys(stats.days).sort();
+    for (const k of keys.slice(0, Math.max(0, keys.length - 400))) delete stats.days[k];   // keep about a year
+    try { localStorage.setItem(STATS, JSON.stringify(stats)); } catch {}
+  }
+
+  // ---------- speed ramp ----------
+  // Speed multiplier now: 70% at the start of a run, rising evenly to 100% over RAMP_MS.
+  function ease(t = performance.now()) {
+    return rampAt && t - rampAt < RAMP_MS ? RAMP_FROM + ((1 - RAMP_FROM) * (t - rampAt)) / RAMP_MS : 1;
+  }
+  // Time the ramp still costs against full speed (the area between the two speeds), so the countdown starts honest.
+  function rampLag(t = performance.now()) {
+    const left = rampAt ? RAMP_MS - (t - rampAt) : 0;
+    return left > 0 ? (((1 - RAMP_FROM) / 2) * left * left) / RAMP_MS : 0;
   }
 
   // ---------- text ----------
@@ -171,7 +314,8 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
 
   function hold(a, layout = true) {
     const b = chunkEnd(a, layout);
-    let ms = (60000 / state.wpm) * (b - a);
+    // easing in applies to real playback only; estimates (layout=false) are at full speed
+    let ms = (60000 / (state.wpm * (layout ? ease() : 1))) * (b - a);
     if (state.pauses && b > a) {
       const e = b - 1;
       if (b === words.length || words[b].p !== words[e].p) ms *= 2.2;
@@ -193,14 +337,24 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     started = { at: Date.now(), pos: state.pos };
     const now = performance.now();
     due = now + hold(state.pos);
-    endAt = now + remaining(state.pos);
+    endAt = now + remaining(state.pos) + rampLag(now);
     schedule();
   }
 
   function play() {
+    if (!ready) return;
     if (!words.length) return openEditor();
+    hw = state.pos;   // words up to here were already counted; a rewind rereads them
     if (state.pos >= words.length) state.pos = 0;
+    else if (!sought) {   // picking up after a pause: back up to re-find the thread
+      const s = sentenceStart(state.pos);
+      const to = state.pos - s <= REWIND_SENTENCE ? s : Math.max(0, state.pos - REWIND_WORDS);
+      if (to !== state.pos) { state.pos = to; paint(true); }   // show it before the clock starts
+    }
+    sought = false;
     playing = true;
+    tick = performance.now();
+    rampAt = state.ramp ? tick : 0;
     restartClock();
     wake(true);
     paint(true);
@@ -211,6 +365,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     clearTimeout(timer);
     wake(false);
     save();
+    saveStats();
     paint();
   }
 
@@ -223,10 +378,19 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
 
   function step() {
     if (!playing) return;
-    state.pos = Math.min(chunkEnd(state.pos), words.length);
+    const now = performance.now(), from = state.pos;
+    state.pos = Math.min(chunkEnd(from), words.length);
+    const stalled = due < now - 1000;
+    if (!stalled) {   // what was read, and how long it took; words reread after a rewind don't count twice
+      const adv = state.pos - from, fresh = state.pos - Math.max(from, hw);
+      if (fresh > 0) tally(fresh, ((now - tick) * fresh) / adv);
+    }
+    hw = Math.max(hw, state.pos);
+    tick = now;
     if (state.pos >= words.length) return finish();
     // after a long stall (tab in background, laptop asleep) carry on from now instead of racing to catch up
-    if (due < performance.now() - 1000) return restartClock(), paint(true);
+    if (stalled) return restartClock(), paint(true);
+    if (rampAt && now - rampAt >= RAMP_MS) { rampAt = 0; endAt = now + remaining(state.pos); }   // eased in: settle the countdown
     due += hold(state.pos);
     schedule();
     paint(true);
@@ -242,7 +406,11 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   }
 
   function seek(i, follow = true) {
+    if (!ready) return;
     state.pos = Math.max(0, Math.min(i, words.length));
+    sought = true;   // a deliberate jump: resume right here
+    hw = 0;
+    tick = performance.now();
     if (playing) {
       if (state.pos >= words.length) return finish();
       restartClock();
@@ -320,6 +488,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     text($('chunk'), String(state.chunk));
     text($('size'), String(SIZES[state.size]));
     put($('pauses'), 'c', state.pauses, (v) => { $('pauses').checked = v; });
+    put($('ramp'), 'c', state.ramp, (v) => { $('ramp').checked = v; });
     put($('theme'), 'mode', state.mode, (m) => {
       for (const el of document.querySelectorAll('[data-mode]')) el.setAttribute('aria-checked', el.dataset.mode === m);
     });
@@ -485,6 +654,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
 
   // ---------- editing and files ----------
   function openEditor() {
+    if (!ready) return;
     if (playing) pause();
     $('src').value = doc.text;
     $('editor').hidden = false;
@@ -493,26 +663,185 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     $('src').focus();
   }
 
-  function closeEditor() {
+  async function closeEditor() {
     if ($('editor').hidden) return;
     const v = $('src').value;
     $('editor').hidden = true;
-    if (v !== doc.text) setDoc({ text: v, title: '', chapters: [] });   // edited text no longer matches the chapters
-    else paint(true);
-  }
-
-  function setDoc(d, msg) {
-    if (playing) pause();
-    doc = { title: '', chapters: [], ...d };
+    // an emptied editor keeps the text it had, rather than leaving a blank book behind
+    if (v === norm(doc.text) || !/\S/.test(v)) return paint(true);
+    if (!doc.id) return addBook({ text: v }, null, true);   // editing the sample starts the library
+    // editing a book edits it in place; its chapters no longer line up, and it starts again from the top
+    Object.assign(doc, {
+      text: v, chapters: [], pos: 0, words: countWords(v), hash: hashOf(v), snip: snipOf(v),
+      title: v.slice(0, 200) === doc.text.slice(0, 200) ? doc.title : '',
+    });
     state.pos = 0;
+    sought = false;
     buildText();
-    const kept = saveDoc();
+    syncMeta(doc);
+    persist(doc);   // the text changed: this is the one place besides adding a book that writes it
     save();
     window.scrollTo({ top: 0 });
     paint();
-    if (!kept) toast('This is too long to keep on this device, so it won’t be here after you close the page.');
-    else if (msg) toast(msg);
   }
+
+  // Make rec the open book, at pos. touch: it was opened just now (as opposed to restored at startup).
+  function activate(rec, pos = rec.pos, touch = true) {
+    if (playing) pause();
+    saveBook();   // keep where the previous book stopped
+    doc = rec;
+    state.book = rec.id;
+    state.pos = pos;
+    sought = false;
+    buildText();   // clamps pos
+    if (rec.id) {
+      rec.pos = state.pos;
+      if (touch) { rec.openedAt = Date.now(); store.patch(rec.id, rec.hash, { openedAt: rec.openedAt }).then(warn); }
+      syncMeta(rec);
+    }
+    save();
+    window.scrollTo({ top: 0 });
+    paint(state.pos > 0);   // reopen where you left off
+  }
+
+  // Add a text to the library and open it; the same text again just opens the copy already there.
+  async function addBook(d, msg, edited) {
+    if (playing) pause();
+    if (!ready) return toast('Still loading your library, try again in a moment');
+    const text = norm(d.text || ''), n = countWords(text);
+    if (!n) return toast('There’s no text to read in that');
+    const hash = hashOf(text);
+    const dup = edited ? null : lib.find((b) => b.hash === hash);
+    if (dup) {
+      await openBook(dup.id);
+      return toast(`“${label(dup)}” is already in your library`);
+    }
+    const now = Date.now();
+    const rec = { id: newId(), title: d.title || '', text, chapters: d.chapters || [], pos: 0, words: n, hash, snip: snipOf(text), addedAt: now, openedAt: now };
+    persist(rec);
+    activate(rec, 0, false);
+    try { localStorage.setItem(LIB, String(now)); } catch {}
+    if (msg) toast(msg);
+  }
+
+  async function openBook(id) {
+    if (id === doc.id) return;
+    let rec = null;
+    try { rec = await store.get(id); } catch {}
+    if (!rec) { lib = lib.filter((b) => b.id !== id); return toast('Couldn’t open that book'); }
+    activate({ title: '', chapters: [], pos: 0, ...rec });
+  }
+
+  async function removeBook(id) {
+    const b = lib.find((x) => x.id === id);
+    if (!b || !confirm(`Delete “${label(b)}” from your library? This can’t be undone.`)) return;
+    const wasOpen = id === doc.id;
+    if (wasOpen) { if (playing) pause(); doc = { id: null, title: '', text: '', chapters: [], pos: 0 }; state.book = null; }   // so nothing writes it back
+    await store.del(id);
+    try { localStorage.setItem(LIB, String(Date.now())); } catch {}
+    lib = lib.filter((x) => x.id !== id);
+    if (wasOpen) await showLatest();
+    renderLibrary();
+  }
+
+  // open `prefer` (restoring its saved place), else the most recently opened book, else the sample
+  async function showLatest(prefer) {
+    const keep = state.pos;
+    const order = [...lib].sort((x, y) => y.openedAt - x.openedAt).sort((x, y) => (y.id === prefer) - (x.id === prefer));
+    for (const b of order) {
+      let rec = null;
+      try { rec = await store.get(b.id); } catch {}
+      if (rec) return activate({ title: '', chapters: [], pos: 0, ...rec }, b.id === prefer ? keep : undefined, false);
+      lib = lib.filter((x) => x.id !== b.id);
+    }
+    activate({ id: null, title: '', text: SAMPLE, chapters: [], pos: 0 }, 0, false);
+  }
+
+  // ---------- library and stats panel ----------
+  const panel = $('panel');
+  function openPanel(tab) {
+    if (!ready) return;
+    if (playing) pause();
+    closeEditor();   // (applies a pending edit)
+    showTab(tab);
+    if (!panel.open) panel.showModal();
+  }
+  function showTab(tab) {
+    for (const el of panel.querySelectorAll('[data-tab]')) el.setAttribute('aria-checked', el.dataset.tab === tab);
+    $('libView').hidden = tab !== 'library';
+    $('statsView').hidden = tab !== 'stats';
+    if (tab === 'library') renderLibrary(); else renderStats();
+  }
+
+  function renderLibrary() {
+    const ul = $('books');
+    ul.textContent = '';
+    const list = [...lib].sort((a, b) => b.openedAt - a.openedAt);
+    $('libEmpty').hidden = list.length > 0;
+    for (const b of list) {
+      const pos = b.id === doc.id ? state.pos : b.pos;
+      const pct = b.words ? Math.min(100, Math.floor((pos / b.words) * 100)) : 0;
+      const li = document.createElement('li');
+      li.className = 'book';
+      if (b.id === doc.id) li.setAttribute('aria-current', 'true');
+      const open = document.createElement('button');
+      open.type = 'button'; open.className = 'book-open'; open.dataset.open = b.id;
+      const t = document.createElement('span'); t.className = 'book-title'; t.textContent = label(b);
+      const m = document.createElement('span'); m.className = 'book-meta';
+      m.textContent = `${pct}% · ${b.words.toLocaleString()} words`;
+      const bar = document.createElement('span'); bar.className = 'book-bar';
+      const fill = document.createElement('i'); fill.style.width = pct + '%';
+      bar.append(fill);
+      open.append(t, m, bar);
+      const del = document.createElement('button');
+      del.type = 'button'; del.className = 'book-del'; del.dataset.del = b.id;
+      del.title = del.ariaLabel = `Delete ${label(b)}`; del.textContent = '×';
+      li.append(open, del);
+      ul.append(li);
+    }
+  }
+
+  function renderStats() {
+    saveStats();   // fold in our own unsaved reading, and whatever other tabs have written
+    const days = stats.days, get = (d) => days[dayKey(d)] || { words: 0, ms: 0 };
+    const back = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return d; };
+    const today = get(new Date());
+    // streak: consecutive days with a minute or more read; today may still be to come
+    let streak = 0;
+    for (let i = get(new Date()).ms >= 60000 ? 0 : 1; get(back(i)).ms >= 60000; i++) streak++;
+    let w = 0, ms = 0;
+    for (let i = 0; i < 7; i++) { const d = get(back(i)); w += d.words; ms += d.ms; }
+    const mins = Math.round(today.ms / 60000);
+    $('stWords').textContent = today.words.toLocaleString();
+    $('stMins').textContent = today.ms && !mins ? 'under a minute' : `${mins} min`;
+    $('stStreak').textContent = streak;
+    $('stWpm').textContent = ms >= 30000 ? Math.round(w / (ms / 60000)) : '–';
+    const chart = $('chart');
+    chart.textContent = '';
+    const series = Array.from({ length: 14 }, (_, i) => back(13 - i));
+    const max = Math.max(1, ...series.map((d) => get(d).words));
+    for (const d of series) {
+      const v = get(d), col = document.createElement('span'), bar = document.createElement('i');
+      col.className = 'day';
+      col.title = `${d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} · ${v.words.toLocaleString()} words · ${Math.round(v.ms / 60000)} min`;
+      bar.style.height = v.words ? Math.max(4, (v.words / max) * 100) + '%' : '';
+      if (d.toDateString() === new Date().toDateString()) col.classList.add('today');
+      col.append(bar);
+      chart.append(col);
+    }
+  }
+
+  $('libBtn').addEventListener('click', () => openPanel('library'));
+  $('statsBtn').addEventListener('click', () => openPanel('stats'));
+  $('panelClose').addEventListener('click', () => panel.close());
+  panel.addEventListener('click', (ev) => {
+    if (ev.target === panel) return panel.close();   // the backdrop
+    if (ev.target.closest('[data-tab]')) return showTab(ev.target.closest('[data-tab]').dataset.tab);
+    const open = ev.target.closest('[data-open]'), del = ev.target.closest('[data-del]');
+    if (open) openBook(open.dataset.open).then(() => panel.close());
+    else if (del) removeBook(del.dataset.del);
+    else if (ev.target.closest('#libOpen')) { panel.close(); $('file').click(); }
+  });
 
   function srcMeta() {
     const n = parse($('src').value).length;
@@ -521,6 +850,8 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
 
   async function openFile(f) {
     if (!f) return;
+    if (!ready) return toast('Still loading your library, try again in a moment');
+    if (panel.open) panel.close();
     $('editor').hidden = true;
     const kind = /\.epub$/i.test(f.name) || f.type === 'application/epub+zip' ? 'epub'
       : /\.pdf$/i.test(f.name) || f.type === 'application/pdf' ? 'pdf'
@@ -531,12 +862,12 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       if (kind === 'text') {
         let t = await f.text();
         if (/\.html?$/i.test(f.name) || f.type === 'text/html') t = new DOMParser().parseFromString(t, 'text/html').body.innerText;
-        return setDoc({ text: t, title: f.name.replace(/\.[^.]+$/, '') }, `Opened ${f.name}`);
+        return addBook({ text: t, title: f.name.replace(/\.[^.]+$/, '') }, `Opened ${f.name}`);
       }
       toast(`Opening ${f.name}…`, true);
       const d = await window.WPMFormats[kind](f, (m) => toast(m, true));
       const n = parse(d.text).length;
-      setDoc(d, `Opened ${d.title} · ${n.toLocaleString()} words${d.chapters.length ? ` · ${d.chapters.length} chapters` : ''}`);
+      await addBook(d, `Opened ${d.title} · ${n.toLocaleString()} words${d.chapters.length ? ` · ${d.chapters.length} chapters` : ''}`);
     } catch (err) {
       toast(err?.message || `Couldn’t open ${f.name}`);
     }
@@ -547,6 +878,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   $('restart').addEventListener('click', () => seek(0));
   $('speed').addEventListener('input', (ev) => setSpeed(Number(ev.target.value)));
   $('pauses').addEventListener('change', (ev) => { state.pauses = ev.target.checked; if (playing) restartClock(); save(); paint(); });
+  $('ramp').addEventListener('change', (ev) => { state.ramp = ev.target.checked; if (!state.ramp) rampAt = 0; if (playing) restartClock(); save(); paint(); });
   $('edit').addEventListener('click', openEditor);
   $('open').addEventListener('click', () => $('file').click());
   $('file').addEventListener('change', (ev) => { openFile(ev.target.files[0]); ev.target.value = ''; });
@@ -620,6 +952,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   document.addEventListener('click', (ev) => { if (ev.detail > 0) ev.target.closest('button')?.blur(); });
 
   document.addEventListener('keydown', (ev) => {
+    if (panel.open || !ready) return;   // the panel handles its own keys (Esc closes it)
     const t = ev.target instanceof Element ? ev.target : document.body;
     if (t.matches('textarea')) {
       if (ev.key === 'Escape' || (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))) { ev.preventDefault(); closeEditor(); }
@@ -642,6 +975,8 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       f: () => setMode(state.mode === 'guide' ? 'flash' : 'guide'),
       e: openEditor,
       o: () => $('file').click(),
+      l: () => openPanel('library'),
+      s: () => openPanel('stats'),
       t: () => setFont(FONTS[(FONTS.indexOf(state.font) + 1) % FONTS.length]),
       c: () => { const i = COLORS.findIndex((c) => c.hue === state.hue); setHue(COLORS[(i + 1) % COLORS.length].hue); },
       ',': () => setSize(state.size - 1), '<': () => setSize(state.size - 1),
@@ -670,15 +1005,26 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   $('install').addEventListener('click', () => { installEvent?.prompt(); $('install').hidden = true; });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) save();
+    if (document.hidden) { save(); saveStats(); }
     else if (playing) wake(true);   // the lock is dropped whenever the page is hidden
   });
+  window.addEventListener('pagehide', () => { save(); saveStats(); });
 
-  // another tab changed the text or settings
+  function refreshLib() {
+    if (store.db) store.all().then((l) => { lib = l; if (panel.open && !$('libView').hidden) renderLibrary(); }).catch(() => {});
+  }
+  // another tab changed settings, its place in a book, the library or the stats
   window.addEventListener('storage', (ev) => {
-    if ((ev.key !== KEY && ev.key !== DOC) || playing) return;
-    state = load();
-    if (ev.key === DOC) { doc = loadDoc(); buildText(); }
+    if (!ready) return;
+    if (ev.key === STATS) { if (panel.open && !$('statsView').hidden) renderStats(); return; }
+    if (ev.key === LIB) return refreshLib();
+    if (ev.key !== KEY) return;
+    refreshLib();
+    if (playing) return;
+    // each tab keeps its own open book; the place only follows when both are in the same one
+    const { pos, book, ...rest } = load();
+    Object.assign(state, rest);
+    if (book === state.book && pos !== state.pos) { state.pos = Math.min(pos, words.length); sought = true; }   // not our own pause point: no rewind
     paint();
   });
 
@@ -687,11 +1033,58 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   const shared = [q.get('text'), q.get('url')].filter(Boolean).join('\n\n');
   if (location.search) history.replaceState(null, '', location.pathname);
 
-  if (shared) { doc = { text: shared, title: q.get('title') || '', chapters: [] }; state.pos = 0; saveDoc(); save(); }
-  else if (!localStorage.getItem(DOC)) { saveDoc(); save(); }   // move text saved by an earlier version
-  buildText();
+  // Move the single document an earlier version kept in localStorage into the library, then forget it there.
+  // It is only forgotten once it is safely in the library (or is just the untouched sample, or is already there).
+  async function migrate() {
+    let old = null;
+    try { const d = JSON.parse(localStorage.getItem(DOC)); if (d && typeof d.text === 'string') old = d; } catch {}
+    if (!old && typeof state.text === 'string') old = { text: state.text };   // earlier still kept it in the settings
+    if (old) {
+      const text = norm(old.text), hash = hashOf(text);
+      if (countWords(text) && !(text === SAMPLE && !old.title) && !lib.some((b) => b.hash === hash)) {
+        const now = Date.now();
+        const rec = { id: newId(), title: old.title || '', text, chapters: old.chapters || [], pos: state.pos, words: countWords(text), hash, snip: snipOf(text), addedAt: now, openedAt: now };
+        if (!(await store.put(rec))) return;   // couldn't keep it: leave the old copy where it is
+        state.book = rec.id;
+        lib.push(metaOf(rec));
+      }
+    }
+    delete state.text;
+    try { localStorage.removeItem(DOC); } catch {}
+    writeState();
+  }
+
+  async function init() {
+    try {
+      const opened = await store.open();
+      if (opened === 'timeout') {   // slow, not absent: don't mistake it for an empty library, or overwrite the saved place
+        frozen = true;
+        doc = { id: null, title: '', text: '', chapters: [], pos: 0 };
+        buildText();
+        $('text').innerHTML = '<p class="meta">Library unavailable. Reload to try again.</p>';
+        paint();
+        return toast('Library unavailable — reload to try again', true);
+      }
+      if (opened === 'ok') {
+        lib = await store.all();
+        await migrate();
+      } else {   // no IndexedDB: the one document in localStorage, as before
+        try { const d = JSON.parse(localStorage.getItem(DOC)); if (d && typeof d.text === 'string') store.mem.set(d.id ||= newId(), { title: '', chapters: [], pos: state.pos, words: countWords(d.text), hash: hashOf(d.text), snip: snipOf(d.text), addedAt: 0, openedAt: 0, ...d }); } catch {}
+        lib = await store.all();
+      }
+      await showLatest(state.book);   // for a share too: this writes back the place in the book we're leaving
+      ready = true;
+      if (shared) await addBook({ text: shared, title: q.get('title') || '' });
+    } catch {
+      frozen = true;   // something unexpected: show the sample, but don't overwrite what's saved
+      activate({ id: null, title: '', text: SAMPLE, chapters: [], pos: 0 }, 0, false);
+      ready = true;
+    }
+    paint(state.pos > 0);
+  }
+
   if (state.theme !== 'auto') document.documentElement.dataset.theme = state.theme;
-  paint(state.pos > 0);   // reopen where you left off
+  init();
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

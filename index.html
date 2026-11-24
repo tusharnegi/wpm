@@ -49,11 +49,17 @@
       </div>
       <input id="speed" type="range" min="50" max="1000" step="10" value="250" aria-label="Words per minute">
       <div class="opts">
-        <label class="switch" title="Linger a little on commas, full stops and paragraph ends">
-          <input type="checkbox" id="pauses"> Pause at punctuation
-        </label>
-        <span id="meta" class="meta"></span>
+        <span class="switches">
+          <label class="switch" title="Linger a little on commas, full stops and paragraph ends">
+            <input type="checkbox" id="pauses"> Pause at punctuation
+          </label>
+          <label class="switch" title="Start each run at 70% speed and rise to full speed over a few seconds">
+            <input type="checkbox" id="ramp"> Ease in
+          </label>
+        </span>
         <span class="opts-actions">
+          <button type="button" id="libBtn" class="pill" title="Your books (L)">Library</button>
+          <button type="button" id="statsBtn" class="pill" title="Reading stats (S)">Stats</button>
           <button type="button" id="open" class="pill" title="Open a text, EPUB or PDF file (O)">Open file</button>
           <button type="button" id="edit" class="pill" title="Edit text (E)">Edit text</button>
         </span>
@@ -65,6 +71,7 @@
           <button type="button" role="radio" data-font="sans">Sans</button>
           <button type="button" role="radio" data-font="mono">Mono</button>
         </span>
+        <span id="meta" class="meta"></span>
         <span id="swatches" class="swatches" role="radiogroup" aria-label="Highlight colour" title="Highlight colour (C)"></span>
       </div>
       <div id="docbar" class="docbar" hidden>
@@ -93,7 +100,7 @@
 
     <p class="hint">
       <kbd>Space</kbd> play <kbd>←</kbd><kbd>→</kbd> speed <kbd>↑</kbd><kbd>↓</kbd> chunk
-      <kbd>[</kbd><kbd>]</kbd> sentence <kbd>R</kbd> restart <kbd>F</kbd> mode <kbd>E</kbd> edit <kbd>O</kbd> open <kbd>T</kbd> font <kbd>C</kbd> colour
+      <kbd>[</kbd><kbd>]</kbd> sentence <kbd>R</kbd> restart <kbd>F</kbd> mode <kbd>E</kbd> edit <kbd>O</kbd> open <kbd>L</kbd> library <kbd>S</kbd> stats <kbd>T</kbd> font <kbd>C</kbd> colour
     </p>
   </main>
 
@@ -110,6 +117,32 @@
       <span class="stats"><b id="stats"></b><span id="left"></span></span>
     </div>
   </footer>
+
+  <dialog id="panel" class="panel" aria-label="Library and stats">
+    <div class="panel-in">
+      <div class="panel-head">
+        <span class="seg-ctl" role="radiogroup" aria-label="Show">
+          <button type="button" role="radio" data-tab="library">Library</button>
+          <button type="button" role="radio" data-tab="stats">Stats</button>
+        </span>
+        <button type="button" id="panelClose" class="pill">Close <kbd>Esc</kbd></button>
+      </div>
+      <div id="libView">
+        <ul id="books" class="books"></ul>
+        <p id="libEmpty" class="meta" hidden>No books yet. Open a text, EPUB or PDF file, or edit the text, and it will be kept here.</p>
+        <button type="button" id="libOpen" class="pill">Open file</button>
+      </div>
+      <div id="statsView" hidden>
+        <div class="figs">
+          <div class="fig"><b id="stWords">0</b><span>words today</span><small id="stMins"></small></div>
+          <div class="fig"><b id="stStreak">0</b><span>day streak</span><small>1+ min a day</small></div>
+          <div class="fig"><b id="stWpm">–</b><span>wpm, 7 days</span><small>as actually read</small></div>
+        </div>
+        <div id="chart" class="days" role="img" aria-label="Words read each day over the last 14 days"></div>
+        <p class="meta chart-cap">Words per day, last 14 days</p>
+      </div>
+    </div>
+  </dialog>
 
   <div id="toast" class="toast" hidden><span id="toastText"></span></div>
   <div id="drop" class="drop" hidden>Drop a text, EPUB or PDF file to read it</div>
