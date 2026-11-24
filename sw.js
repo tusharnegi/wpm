@@ -1,5 +1,5 @@
 // Network first, so a deploy shows up on the next load; the cache only serves when offline.
-const CACHE = 'wpm-v3';
+const CACHE = 'wpm-v4';
 const SHELL = ['./', 'style.css', 'app.js', 'formats.js', 'manifest.json', 'icon.svg', 'fonts/jbm-400.woff2', 'fonts/jbm-700.woff2'];
 
 self.addEventListener('install', (e) => {
