@@ -247,5 +247,79 @@ window.WPMFormats = (() => {
     return { title, text: paras.join('\n'), chapters: clean(chapters.filter((c) => c.t), n) };
   }
 
-  return { epub, pdf };
+  // ---------- web pages ----------
+  // A static page can't fetch other sites (CORS), so pages go through r.jina.ai, which returns the article's
+  // main text as Markdown. That turns into paragraphs here, with its headings as chapters.
+  const READER = 'https://r.jina.ai/';
+  function asUrl(s) {
+    s = String(s || '').trim();
+    if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+    try { const u = new URL(s); return /\./.test(u.hostname) ? u.href : null; } catch { return null; }
+  }
+  async function url(link, progress) {
+    const href = asUrl(link);
+    if (!href) throw new Error('That doesn’t look like a web address');
+    progress?.(`Fetching ${new URL(href).hostname}…`);
+    let res;
+    try {
+      res = await fetch(READER + href, { headers: { Accept: 'application/json', 'X-Retain-Images': 'none' } });
+    } catch { throw new Error('Couldn’t reach the page. Check your connection and try again.'); }
+    if (res.status === 429) throw new Error('Too many pages fetched just now. Wait a minute and try again.');
+    let data = null;
+    try { data = (await res.json()).data; } catch {}
+    if (!res.ok || !data?.content) throw new Error(`Couldn’t read that page${res.ok ? '' : ` (error ${res.status})`}`);
+    const d = fromMarkdown(data.content);
+    if (!d.text.trim()) throw new Error('That page has no text to read');
+    let host = '';
+    try { host = new URL(data.url || href).hostname.replace(/^www\./, ''); } catch {}
+    return { title: (data.title || '').trim() || host, text: d.text, chapters: d.chapters, src: data.url || href };
+  }
+
+  function fromMarkdown(md) {
+    const paras = [], chapters = [];
+    let n = 0, block = [];
+    // a link target: (url) or (url "title"), where both may hold balanced brackets, e.g. Wikipedia's "Chunking (psychology)"
+    const T = String.raw`\((?:[^()\s]|\([^()]*\))*(?:\s+"(?:[^"\\]|\\.)*")?\)`;
+    const IMG = new RegExp(String.raw`!\[[^\]]*\]` + T, 'g'), LINK = new RegExp(String.raw`\[((?:[^\[\]]|\[[^\]]*\])*)\]` + T, 'g');   // the text may hold [brackets], like a footnote's [1]
+    const inline = (t) => t
+      .replace(IMG, '')                                   // images
+      .replace(LINK, (m, t, at, all) => (all[at + m.length] === '[' ? t + ' ' : t))   // links keep their text; two in a row keep a space
+      .replace(/\[(?:\d+|[a-z]|edit|citation needed)\]/gi, '')  // footnote and wiki markers, before [ref][links] would join them
+      .replace(/\[([^\]]*)\]\[[^\]]*\]/g, '$1')
+      .replace(/<(https?:[^>]+)>/g, '')                   // bare autolinks
+      .replace(/`+/g, '')
+      .replace(/(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g, '$2')
+      .replace(/(^|[^\w*])[*_](?=\S)(.+?)(?<=\S)[*_](?![\w*])/g, '$1$2')
+      .replace(/\s+/g, ' ').trim();
+    const emit = (t, heading) => {
+      t = inline(t);
+      const c = (t.match(/\S+/g) || []).length;
+      if (!c) return;
+      if (heading) chapters.push({ t: t.slice(0, 120), i: n });
+      paras.push(t); n += c;
+    };
+    const flush = () => { if (block.length) emit(block.join(' ')); block = []; };
+    const lines = md.replace(/\r\n?/g, '\n').split('\n');
+    let fence = false;
+    for (let k = 0; k < lines.length; k++) {
+      const raw = lines[k], line = raw.trim();
+      if (/^(```|~~~)/.test(line)) { flush(); fence = !fence; continue; }
+      if (fence) { if (line) emit(line); continue; }
+      if (!line) { flush(); continue; }
+      const next = (lines[k + 1] || '').trim();
+      if (/^(=+|-+)$/.test(next) && !/^[-*+]\s/.test(line) && block.length === 0) { emit(line, true); k++; continue; }   // setext heading
+      let m;
+      if ((m = /^#{1,6}\s+(.*?)\s*#*$/.exec(line))) { flush(); emit(m[1], true); continue; }
+      if (/^([-*_]\s*){3,}$/.test(line)) { flush(); continue; }                 // rule
+      if (/^\|?\s*:?-{2,}/.test(line) && line.includes('-') && /^[\s|:-]+$/.test(line)) continue;   // table divider
+      if (line.startsWith('|')) { flush(); emit(line.split('|').map((c) => c.trim()).filter(Boolean).join(' · ')); continue; }
+      if ((m = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line))) { flush(); emit(m[1]); continue; }   // list item: its own paragraph
+      block.push(line.replace(/^>\s?/, ''));
+    }
+    flush();
+    // a heading with nothing after it (a page footer, say) isn't a chapter
+    return { text: paras.join('\n'), chapters: clean(chapters.filter((c) => c.i < n), n) };
+  }
+
+  return { epub, pdf, url, asUrl };
 })();

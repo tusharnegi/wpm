@@ -137,12 +137,28 @@ button { cursor: pointer; }
 .w { cursor: pointer; border-radius: 4px; transition: opacity 0.25s; }
 .w:hover { background: var(--line); }
 ::highlight(read) { color: color-mix(in oklch, var(--fg) 42%, var(--panel)); }
-::highlight(chunk) { color: var(--fg); background-color: color-mix(in oklch, var(--c) 32%, transparent); }
+::highlight(chunk) { color: var(--fg); }   /* its background is the sliding .hlbox */
 .w.read { opacity: 0.45; }
-.w.hl {
-  opacity: 1;
-  background: color-mix(in oklch, var(--c) 32%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in oklch, var(--c) 32%, transparent);
+.w.hl { opacity: 1; }
+.text { position: relative; isolation: isolate; }   /* the block below sits behind the words, above the panel */
+.hlbox {
+  position: absolute; left: 0; top: 0; z-index: -1; pointer-events: none; opacity: 0;
+  border-radius: 6px; background: color-mix(in oklch, var(--c) 32%, transparent);
+  transition-property: transform, width, height, opacity; transition-timing-function: cubic-bezier(0.25, 0.8, 0.3, 1);
+}
+.hlbox.show { opacity: 1; }
+
+/* bold style: everything fades back, the chunk stands out in full ink and a little heavier, and the words
+   ease between the two. The weight is drawn with a text-shadow, so the line never rewraps. */
+:root[data-style="bold"] .text { color: color-mix(in oklch, var(--fg) 34%, var(--panel)); }
+:root[data-style="bold"] .w {
+  opacity: 1; text-shadow: 0.022em 0 0 transparent, -0.022em 0 0 transparent;
+  transition: color 0.22s ease-out, text-shadow 0.22s ease-out;
+}
+:root[data-style="bold"] .w.read { color: color-mix(in oklch, var(--fg) 26%, var(--panel)); }
+:root[data-style="bold"] .w.hl {
+  color: var(--fg); transition-duration: 0.12s;
+  text-shadow: 0.022em 0 0 currentColor, -0.022em 0 0 currentColor;
 }
 
 .stage {
@@ -244,7 +260,9 @@ kbd {
   from { box-shadow: 0 0 0 0 color-mix(in oklch, var(--c) 55%, transparent); }
   to { box-shadow: 0 0 0 12px transparent; }
 }
-@media (prefers-reduced-motion: reduce) { .on .play { animation: none; } .fill, .w { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .on .play { animation: none; } .fill { transition: none; } .w { transition: none; } }
+/* the highlight's slide and the bold words' fade stay on with reduced motion (the rules above win on
+   specificity): they're short and small, like the scrolling, and a highlight that jumps is harder to follow */
 .icon { width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--mute); padding: 0; display: grid; place-items: center; }
 .icon:hover { color: var(--fg); border-color: var(--mute); }
 .icon svg { width: 18px; height: 18px; fill: currentColor; }
@@ -270,3 +288,13 @@ kbd {
   .stepper { flex: 1; }
   .look .meta { text-align: left; flex-basis: 100%; order: 3; }
 }
+
+/* open link */
+.link-dlg { width: min(460px, calc(100vw - 32px)); }
+.link-label { font-weight: 600; font-size: 15px; }
+.link-input {
+  width: 100%; padding: 10px 12px; font-size: 16px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg); outline: none;
+}
+.link-input:focus { border-color: var(--mute); }
+.link-dlg .meta { margin: 0; line-height: 1.5; }
