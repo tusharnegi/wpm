@@ -13,7 +13,7 @@
   <link rel="icon" id="favicon" href="icon.svg">
   <link rel="apple-touch-icon" href="icon-180.png">
   <link rel="stylesheet" href="style.css">
-  <script>try { const s = JSON.parse(localStorage.getItem('wpm.v1')) || {}, r = document.documentElement; if (s.theme && s.theme !== 'auto') r.dataset.theme = s.theme; if (s.font) r.dataset.font = s.font; if (s.hue != null) r.style.setProperty('--hue', s.hue); } catch {}</script>
+  <script>try { const s = JSON.parse(localStorage.getItem('wpm.v1')) || {}, r = document.documentElement; if (s.theme && s.theme !== 'auto') r.dataset.theme = s.theme; if (s.font) r.dataset.font = s.font; if (s.hue != null) r.style.setProperty('--hue', s.hue); if (s.style === 'bold') r.dataset.style = 'bold'; } catch {}</script>
 </head>
 <body>
   <main>
@@ -61,11 +61,16 @@
           <button type="button" id="libBtn" class="pill" title="Your books (L)">Library</button>
           <button type="button" id="statsBtn" class="pill" title="Reading stats (S)">Stats</button>
           <button type="button" id="open" class="pill" title="Open a text, EPUB or PDF file (O)">Open file</button>
+          <button type="button" id="link" class="pill" title="Read a web page (U), or paste a link anywhere">Open link</button>
           <button type="button" id="edit" class="pill" title="Edit text (E)">Edit text</button>
         </span>
         <input type="file" id="file" hidden accept=".txt,.text,.md,.markdown,.csv,.html,.htm,.epub,.pdf,text/*,application/epub+zip,application/pdf">
       </div>
       <div class="look">
+        <span class="seg-ctl" role="radiogroup" aria-label="Highlight style" title="Highlight style (B)">
+          <button type="button" role="radio" data-style-opt="highlight">Highlight</button>
+          <button type="button" role="radio" data-style-opt="bold" aria-label="Bold"><b>Bold</b></button>
+        </span>
         <span class="seg-ctl" role="radiogroup" aria-label="Font" title="Font (T)">
           <button type="button" role="radio" data-font="serif">Serif</button>
           <button type="button" role="radio" data-font="sans">Sans</button>
@@ -100,7 +105,7 @@
 
     <p class="hint">
       <kbd>Space</kbd> play <kbd>←</kbd><kbd>→</kbd> speed <kbd>↑</kbd><kbd>↓</kbd> chunk
-      <kbd>[</kbd><kbd>]</kbd> sentence <kbd>R</kbd> restart <kbd>F</kbd> mode <kbd>E</kbd> edit <kbd>O</kbd> open <kbd>L</kbd> library <kbd>S</kbd> stats <kbd>T</kbd> font <kbd>C</kbd> colour
+      <kbd>[</kbd><kbd>]</kbd> sentence <kbd>R</kbd> restart <kbd>F</kbd> mode <kbd>E</kbd> edit <kbd>O</kbd> open <kbd>U</kbd> link <kbd>B</kbd> bold <kbd>L</kbd> library <kbd>S</kbd> stats <kbd>T</kbd> font <kbd>C</kbd> colour
     </p>
   </main>
 
@@ -117,6 +122,21 @@
       <span class="stats"><b id="stats"></b><span id="left"></span></span>
     </div>
   </footer>
+
+  <dialog id="linkDlg" class="panel link-dlg" aria-label="Read a web page">
+    <form id="linkForm" class="panel-in" novalidate>
+      <label for="linkUrl" class="link-label">Read a web page</label>
+      <input id="linkUrl" class="link-input" type="url" inputmode="url" placeholder="https://…" autocomplete="off" spellcheck="false">
+      <p class="meta">The article’s text is fetched through r.jina.ai, which strips out menus and ads. You can also paste a link anywhere on the page.</p>
+      <div class="editor-bar">
+        <span></span>
+        <span class="editor-actions">
+          <button type="button" id="linkCancel" class="pill">Cancel</button>
+          <button type="submit" class="pill strong">Read</button>
+        </span>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="panel" class="panel" aria-label="Library and stats">
     <div class="panel-in">

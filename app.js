@@ -52,7 +52,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   let iconKey = '';
 
   function load() {
-    const d = { pos: 0, book: null, wpm: 250, chunk: 1, size: 4, mode: 'guide', pauses: false, ramp: true, theme: 'auto', font: 'serif', hue: 150 };
+    const d = { pos: 0, book: null, wpm: 250, chunk: 1, size: 4, mode: 'guide', pauses: false, ramp: true, theme: 'auto', font: 'serif', hue: 150, style: 'highlight' };
     try { return { ...d, ...JSON.parse(localStorage.getItem(KEY)) }; } catch { return d; }
   }
 
@@ -137,7 +137,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     },
   };
 
-  const metaOf = (b) => ({ id: b.id, title: b.title, snip: b.snip, words: b.words, pos: b.pos, hash: b.hash, addedAt: b.addedAt, openedAt: b.openedAt });
+  const metaOf = (b) => ({ id: b.id, title: b.title, src: b.src, snip: b.snip, words: b.words, pos: b.pos, hash: b.hash, addedAt: b.addedAt, openedAt: b.openedAt });
   const label = (b) => b.title || b.snip || 'Untitled';
   const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const countWords = (t) => (t.match(/\S+/g) || []).length;
@@ -254,6 +254,8 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     if (ranges) for (const k in ranges) ranges[k].collapse(true);
     const box = $('text');
     box.textContent = '';
+    box.append(hlbox);   // the sliding highlight lives inside the text, so it scrolls with it
+    boxAt = null;
     const nav = (label, to) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'more'; b.dataset.seek = to; b.textContent = label;
@@ -469,6 +471,44 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     range.setEnd(sp(to - 1).firstChild, sp(to - 1).firstChild.length);
   }
 
+  // The highlight style's block is one element that slides from chunk to chunk along a line, and fades in
+  // at the start of the next line, rather than the colour jumping from one set of words to the next.
+  const hlbox = document.createElement('div');
+  hlbox.className = 'hlbox';
+  hlbox.setAttribute('aria-hidden', 'true');
+  let boxAt = null;      // { x, y } where the block is, or null when it's hidden
+  function placeBox(a, b, show) {
+    const s = sp(a), e = b > a ? sp(b - 1) : null;
+    if (!show || !s || !e || !hlbox.isConnected) {
+      if (boxAt) { hlbox.classList.remove('show'); boxAt = null; }
+      return;
+    }
+    const pad = Math.round(SIZES[state.size] * 0.18);
+    const x = s.offsetLeft - pad, y = s.offsetTop - 1;
+    const w = e.offsetLeft + e.offsetWidth - s.offsetLeft + pad * 2, h = s.offsetHeight + 2;
+    if (boxAt && boxAt.x === x && boxAt.y === y && boxAt.w === w && boxAt.h === h) return;
+    const sameLine = boxAt && Math.abs(boxAt.y - y) < 2;
+    // slide over part of the time the chunk is up, so it settles well before the next step
+    const ms = !sameLine ? 0 : playing ? Math.min(170, Math.max(0, (due - performance.now()) * 0.45)) : 170;
+    hlbox.style.transitionDuration = ms + 'ms';
+    hlbox.style.transform = `translate(${x}px, ${y}px)`;
+    hlbox.style.width = w + 'px';
+    hlbox.style.height = h + 'px';
+    if (!sameLine && boxAt) hlbox.animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+    hlbox.classList.add('show');
+    boxAt = { x, y, w, h };
+  }
+  function setStyle(v) {
+    state.style = v === 'bold' ? 'bold' : 'highlight';
+    if (ranges) {
+      if (state.style === 'bold') { for (const k in ranges) ranges[k].collapse(true); shown = { a: win.a, b: win.b }; }
+      else { for (const el of spans) el.classList.remove('hl', 'read'); shown = { a: win.a, b: win.a }; }
+    }
+    hlbox.classList.remove('show');   // hidden in bold; in highlight it reappears where the chunk is, without sliding there
+    boxAt = null;
+    save(); paint();
+  }
+
   function paint(follow) {
     const n = words.length;
     const a = Math.min(state.pos, n);
@@ -503,15 +543,21 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       iconKey = '';
     });
 
+    put(document.documentElement, 'style', state.style, (v) => {
+      if (v === 'bold') document.documentElement.dataset.style = 'bold'; else delete document.documentElement.dataset.style;
+      for (const el of document.querySelectorAll('[data-style-opt]')) el.setAttribute('aria-checked', el.dataset.styleOpt === v);
+    });
+
     const editing = !$('editor').hidden;
     put($('text'), 'h', editing || state.mode !== 'guide', (v) => { $('text').hidden = v; });
     put($('stage'), 'h', editing || state.mode !== 'flash', (v) => { $('stage').hidden = v; });
 
     if (state.mode === 'guide' && n) {
-      if (ranges) {
+      const bold = state.style === 'bold';
+      if (ranges && !bold) {
         mark(ranges.chunk, a, b);
         mark(ranges.read, 0, a);
-      } else {   // older browsers: toggle classes on just the words whose state changed
+      } else {   // bold style (so the words can fade in and out) and older browsers: toggle classes on just the words whose state changed
         const lo = Math.max(win.a, Math.min(shown.a, a)), hi = Math.min(win.b, Math.max(shown.b, b, shown.a, a));
         for (let i = lo; i < hi; i++) {
           sp(i).classList.toggle('hl', i >= a && i < b);
@@ -520,6 +566,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
         if (a < shown.a) for (let i = Math.max(a, win.a); i < Math.min(shown.a, win.b); i++) sp(i).classList.remove('read');
         shown = { a, b };
       }
+      placeBox(a, b, !bold);
       if (follow && b > a && sp(a)) (playing && follow !== 'jump' ? glideTo(sp(a)) : keepInView(sp(a), follow === 'jump'));
     } else if (state.mode === 'flash') {
       paintFlash(a, b);
@@ -717,7 +764,7 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       return toast(`“${label(dup)}” is already in your library`);
     }
     const now = Date.now();
-    const rec = { id: newId(), title: d.title || '', text, chapters: d.chapters || [], pos: 0, words: n, hash, snip: snipOf(text), addedAt: now, openedAt: now };
+    const rec = { id: newId(), title: d.title || '', src: d.src || '', text, chapters: d.chapters || [], pos: 0, words: n, hash, snip: snipOf(text), addedAt: now, openedAt: now };
     persist(rec);
     activate(rec, 0, false);
     try { localStorage.setItem(LIB, String(now)); } catch {}
@@ -918,6 +965,54 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
     paint(true);
   }
   function setHue(h) { state.hue = h; save(); paint(); }
+  for (const el of document.querySelectorAll('[data-style-opt]')) el.addEventListener('click', () => setStyle(el.dataset.styleOpt));
+  let resizeFrame = 0;   // lines rewrap: move the highlight block with them
+  window.addEventListener('resize', () => { resizeFrame ||= requestAnimationFrame(() => { resizeFrame = 0; boxAt = null; paint(); }); });
+
+  // ---------- web pages ----------
+  async function openLink(link) {
+    if (!ready) return toast('Still loading your library, try again in a moment');
+    if (panel.open) panel.close();
+    if ($('linkDlg').open) $('linkDlg').close();
+    $('editor').hidden = true;
+    if (playing) pause();
+    const href = window.WPMFormats.asUrl(link);
+    const had = href && lib.find((b) => b.src === href);
+    if (had) { await openBook(had.id); return toast(`“${label(had)}” is already in your library`); }
+    try {
+      const d = await window.WPMFormats.url(link, (m) => toast(m, true));
+      const n = parse(d.text).length;
+      await addBook(d, `Opened ${d.title} · ${n.toLocaleString()} words · ${clock((n / state.wpm) * 60)}`);
+    } catch (err) {
+      toast(err?.message || 'Couldn’t open that page');
+    }
+  }
+  const isLink = (t) => /^\s*(https?:\/\/|www\.)\S+\s*$/i.test(t || '');
+  function askLink() {
+    if (!ready) return;
+    if (panel.open) panel.close();
+    if (playing) pause();
+    $('linkUrl').value = '';
+    $('linkDlg').showModal();
+    $('linkUrl').focus();
+  }
+  $('link').addEventListener('click', askLink);
+  $('linkCancel').addEventListener('click', () => $('linkDlg').close());
+  $('linkForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const v = $('linkUrl').value.trim();
+    if (!window.WPMFormats.asUrl(v)) return toast('That doesn’t look like a web address');
+    openLink(v);
+  });
+  $('linkDlg').addEventListener('click', (ev) => { if (ev.target === $('linkDlg')) $('linkDlg').close(); });   // the backdrop
+  // paste a link (or a passage) anywhere outside a text box to read it
+  document.addEventListener('paste', (ev) => {
+    const t = ev.target instanceof Element ? ev.target : document.body;
+    if (t.closest('textarea, input, dialog') || !ready) return;
+    const v = ev.clipboardData?.getData('text') || '';
+    if (isLink(v)) { ev.preventDefault(); openLink(v.trim()); }
+    else if (countWords(v) >= 20) { ev.preventDefault(); addBook({ text: v }, `Pasted ${countWords(v).toLocaleString()} words`); }
+  });
   for (const el of document.querySelectorAll('.look [data-font]')) el.addEventListener('click', () => setFont(el.dataset.font));
   for (const c of COLORS) {
     const b = document.createElement('button');
@@ -952,13 +1047,13 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   document.addEventListener('click', (ev) => { if (ev.detail > 0) ev.target.closest('button')?.blur(); });
 
   document.addEventListener('keydown', (ev) => {
-    if (panel.open || !ready) return;   // the panel handles its own keys (Esc closes it)
+    if (panel.open || $('linkDlg').open || !ready) return;   // dialogs handle their own keys (Esc closes them)
     const t = ev.target instanceof Element ? ev.target : document.body;
     if (t.matches('textarea')) {
       if (ev.key === 'Escape' || (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))) { ev.preventDefault(); closeEditor(); }
       return;
     }
-    if (t.matches('select')) return;
+    if (t.matches('select, input:not([type=range]):not([type=checkbox])')) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     if (t.matches('button') && (ev.key === ' ' || ev.key === 'Enter')) return;
     const k = ev.key;
@@ -978,6 +1073,8 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       l: () => openPanel('library'),
       s: () => openPanel('stats'),
       t: () => setFont(FONTS[(FONTS.indexOf(state.font) + 1) % FONTS.length]),
+      b: () => setStyle(state.style === 'bold' ? 'highlight' : 'bold'),
+      u: askLink,
       c: () => { const i = COLORS.findIndex((c) => c.hue === state.hue); setHue(COLORS[(i + 1) % COLORS.length].hue); },
       ',': () => setSize(state.size - 1), '<': () => setSize(state.size - 1),
       '.': () => setSize(state.size + 1), '>': () => setSize(state.size + 1),
@@ -993,6 +1090,15 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
   document.addEventListener('dragenter', (ev) => { if (hasFile(ev)) { dragDepth++; $('drop').hidden = false; } });
   document.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').hidden = true; } });
   document.addEventListener('dragover', (ev) => { if (hasFile(ev)) ev.preventDefault(); });
+  const hasLink = (ev) => [...(ev.dataTransfer?.types || [])].includes('text/uri-list');
+  document.addEventListener('dragover', (ev) => { if (!hasFile(ev) && hasLink(ev) && !ev.target.closest?.('textarea')) ev.preventDefault(); });
+  document.addEventListener('drop', (ev) => {
+    if (!hasFile(ev) && hasLink(ev) && !ev.target.closest?.('textarea')) {
+      ev.preventDefault();
+      const u = ev.dataTransfer.getData('text/uri-list').split('\n').find((l) => l && !l.startsWith('#'));
+      if (u) openLink(u.trim());
+    }
+  });
   document.addEventListener('drop', (ev) => {
     if (!hasFile(ev)) return;
     ev.preventDefault();
@@ -1074,7 +1180,12 @@ Raise the chunk size to take in two or three words at once. Turn on pausing at p
       }
       await showLatest(state.book);   // for a share too: this writes back the place in the book we're leaving
       ready = true;
-      if (shared) await addBook({ text: shared, title: q.get('title') || '' });
+      if (shared) {
+        // a share is often just a link (sometimes with the page's title as the text): read the page itself
+        const link = q.get('url') || (isLink(q.get('text')) ? q.get('text') : '');
+        if (link && (!q.get('text') || isLink(q.get('text')) || countWords(q.get('text')) < 30)) await openLink(link.trim());
+        else await addBook({ text: shared, title: q.get('title') || '' });
+      }
     } catch {
       frozen = true;   // something unexpected: show the sample, but don't overwrite what's saved
       activate({ id: null, title: '', text: SAMPLE, chapters: [], pos: 0 }, 0, false);
